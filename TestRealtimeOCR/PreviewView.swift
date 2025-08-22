@@ -8,19 +8,19 @@ final class PreviewView: UIView {
     private let overlayLayer = CAShapeLayer()
 
     override init(frame: CGRect) {
-        super.init(frame: frame)
-        setup()
+        super.init(frame: frame); setup()
     }
-
     required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setup()
+        super.init(coder: coder); setup()
     }
 
     private func setup() {
         overlayLayer.strokeColor = UIColor.red.cgColor
         overlayLayer.fillColor = UIColor.clear.cgColor
-        overlayLayer.lineWidth = 3
+        overlayLayer.lineWidth = 2.0
+        overlayLayer.lineJoin = .round
+        overlayLayer.lineCap  = .round
+        overlayLayer.contentsScale = UIScreen.main.scale
         layer.addSublayer(overlayLayer)
     }
 
@@ -29,16 +29,18 @@ final class PreviewView: UIView {
         overlayLayer.frame = bounds
     }
 
-    /// Visionの正規化座標(左下原点)の矩形をプレビュー座標に正確に変換して描画
+    /// Vision正規化矩形(左下原点) → メタデータ矩形(左上原点) → レイヤ矩形に一発変換
     func update(box: CGRect?) {
-        guard let b = box else {
-            overlayLayer.path = nil
-            return
-        }
-        // Vision(左下原点) → メタデータ正規化座標(左上原点)へ変換
+        guard let b = box else { overlayLayer.path = nil; return }
+
+        // Vision(左下原点) → メタデータ(左上原点)
         let metadataRect = CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height)
-        // プレビュー座標へ（AspectFill/回転補正はPreviewLayerが担当）
+        // メタデータ矩形 → レイヤ座標（回転/アスペクト補正はPreviewLayerに任せる）
         let layerRect = videoPreviewLayer.layerRectConverted(fromMetadataOutputRect: metadataRect)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         overlayLayer.path = UIBezierPath(rect: layerRect).cgPath
+        CATransaction.commit()
     }
 }

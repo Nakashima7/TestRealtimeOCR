@@ -1,27 +1,42 @@
-import SwiftUI
+import Foundation
 import AVFoundation
 import Vision
+import SwiftUI
 
 final class OCRCameraModel: NSObject, ObservableObject {
-    // 公開プロパティ（UI とバインディング）
+    // UIへ公開
     @Published var currentText: String = ""
-    @Published var currentBox: CGRect? = nil
+    @Published var currentBox: CGRect? = nil             // Vision正規化座標（0..1）
+    @Published var currentVideoOrientation: AVCaptureVideoOrientation = .portrait
 
-    // カメラ関連
+    // カメラ
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "ocr.session.queue")
     private var activeDevice: AVCaptureDevice?
 
-    // Vision リクエスト（使い回し）
+    // Vision リクエスト
     private lazy var textRequest: VNRecognizeTextRequest = {
         let req = VNRecognizeTextRequest(completionHandler: self.handleRecognizedText)
         req.recognitionLevel = .accurate
         req.recognitionLanguages = ["ja-JP", "en-US"]
         req.usesLanguageCorrection = true
+
+        // ▼より新しいリビジョンに（OSに合わせて）
+        if #available(iOS 17.0, *) {
+            req.revision = VNRecognizeTextRequestRevision3
+        } else if #available(iOS 16.0, *) {
+            req.revision = VNRecognizeTextRequestRevision2
+        }
+
+        // ▼小さめ文字も拾いやすく
+        req.minimumTextHeight = 0.012
+
+        // ▼ROIは全画面（必要に応じて上部帯などに調整可）
+        req.regionOfInterest = CGRect(x: 0, y: 0, width: 1, height: 1)
         return req
     }()
 
-    // キャプチャ開始/停止
+    // 起動/停止
     func start() {
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
@@ -29,19 +44,16 @@ final class OCRCameraModel: NSObject, ObservableObject {
             if !self.session.isRunning { self.session.startRunning() }
         }
     }
-
     func stop() {
-        sessionQueue.async { [weak self] in
-            self?.session.stopRunning()
-        }
+        sessionQueue.async { [weak self] in self?.session.stopRunning() }
     }
 
     // セッション構成
     private func configureSession() {
         session.beginConfiguration()
-        session.sessionPreset = .hd1280x720 // 認識高速化のため解像度を抑える
+        session.sessionPreset = .hd1280x720 // リアルタイム性重視
 
-        // 入力（至近距離向け：超広角を優先し、無ければ広角）
+        // 入力（超広角優先、なければ広角）
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInUltraWideCamera, .builtInWideAngleCamera],
             mediaType: .video,
@@ -50,13 +62,12 @@ final class OCRCameraModel: NSObject, ObservableObject {
         guard let device = discovery.devices.first,
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
-            session.commitConfiguration()
-            return
+            session.commitConfiguration(); return
         }
         session.addInput(input)
         self.activeDevice = device
 
-        // 近距離向けのフォーカス/露出設定
+        // 近距離向けAF/AE
         do {
             try device.lockForConfiguration()
             if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
@@ -67,116 +78,121 @@ final class OCRCameraModel: NSObject, ObservableObject {
             if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5) }
             if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+            // 軽いズームで文字サイズを確保
             let desiredZoom: CGFloat = 1.6
             let maxZoom = min(device.activeFormat.videoMaxZoomFactor, 2.0)
             device.videoZoomFactor = min(max(1.0, desiredZoom), maxZoom)
             device.unlockForConfiguration()
-        } catch {
-            // エラー処理は要件により省略
-        }
+        } catch {}
 
         // 出力（フレーム取得）
         let output = AVCaptureVideoDataOutput()
         output.alwaysDiscardsLateVideoFrames = true
-        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
+                                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
         let outputQueue = DispatchQueue(label: "ocr.video.output.queue")
         output.setSampleBufferDelegate(self, queue: outputQueue)
-        guard session.canAddOutput(output) else {
-            session.commitConfiguration()
-            return
-        }
+        guard session.canAddOutput(output) else { session.commitConfiguration(); return }
         session.addOutput(output)
-        // 以降、接続の向きを portrait に固定（プレビュー側と一致）
-        output.connection(with: .video)?.videoOrientation = .portrait
-        output.connection(with: .video)?.isVideoMirrored = false
+
+        // 向き/ミラー固定（プレビュー側と一致させる）
+        if let conn = output.connection(with: .video) {
+            conn.videoOrientation = .portrait
+            if conn.isVideoMirroringSupported {
+                conn.automaticallyAdjustsVideoMirroring = false
+                conn.isVideoMirrored = false
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.currentVideoOrientation = conn.videoOrientation
+            }
+        }
 
         session.commitConfiguration()
     }
 }
 
-// MARK: - AVCaptureVideoDataOutputSampleBufferDelegate
+// MARK: - フレーム → Vision 実行
 extension OCRCameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        // プレビューと同じ向きになるように、接続情報から EXIF を算出
-        let videoOrientation = connection.videoOrientation
-        let isMirrored = connection.isVideoMirrored
-        let position = activeDevice?.position ?? .back
-        let orientation = Self.cgImageOrientation(for: position, videoOrientation: videoOrientation, isMirrored: isMirrored)
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
-        do {
-            try handler.perform([textRequest])
-        } catch {
-            // エラー処理不要の要件
-        }
+        let orientation = Self.cgImageOrientation(
+            for: activeDevice?.position ?? .back,
+            videoOrientation: connection.videoOrientation,
+            isMirrored: connection.isVideoMirrored
+        )
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer,
+                                            orientation: orientation,
+                                            options: [:])
+        do { try handler.perform([textRequest]) } catch {}
     }
 }
 
-// MARK: - Vision コールバック（中央に最も近い1件を選択）
+// MARK: - Vision コールバック（最上段→その中で最左）
 extension OCRCameraModel {
-    /// AVCapture と Vision で座標系のズレが出ないように EXIF 方向を厳密に算出
-    fileprivate static func cgImageOrientation(for position: AVCaptureDevice.Position, videoOrientation: AVCaptureVideoOrientation, isMirrored: Bool) -> CGImagePropertyOrientation {
+    /// EXIF方向のマッピング（左右反転対策を反映）
+    fileprivate static func cgImageOrientation(
+        for position: AVCaptureDevice.Position,
+        videoOrientation: AVCaptureVideoOrientation,
+        isMirrored: Bool
+    ) -> CGImagePropertyOrientation {
         switch (position, videoOrientation) {
-        case (.back, .portrait): return .right
-        case (.back, .portraitUpsideDown): return .left
-        case (.back, .landscapeRight): return .down
-        case (.back, .landscapeLeft): return .up
-        case (.front, .portrait): return isMirrored ? .leftMirrored : .left
-        case (.front, .portraitUpsideDown): return isMirrored ? .rightMirrored : .right
-        case (.front, .landscapeRight): return isMirrored ? .upMirrored : .up
-        case (.front, .landscapeLeft): return isMirrored ? .downMirrored : .down
-        @unknown default: return .right
+        // 背面（portrait は .left にする）※従来 .right だと左右反転の症状が出るケースあり
+        case (.back, .portrait): return .left
+        case (.back, .portraitUpsideDown): return .right
+        case (.back, .landscapeRight): return .up
+        case (.back, .landscapeLeft):  return .down
+
+        // 前面カメラ（ミラー有無に応じて）
+        case (.front, .portrait): return isMirrored ? .rightMirrored : .right
+        case (.front, .portraitUpsideDown): return isMirrored ? .leftMirrored : .left
+        case (.front, .landscapeRight): return isMirrored ? .downMirrored : .down
+        case (.front, .landscapeLeft):  return isMirrored ? .upMirrored   : .up
+        @unknown default: return .left
         }
     }
 
     fileprivate func handleRecognizedText(request: VNRequest, error: Error?) {
         guard let results = request.results else {
-            DispatchQueue.main.async {
-                self.currentText = ""
-                self.currentBox = nil
-            }
+            DispatchQueue.main.async { self.currentText = ""; self.currentBox = nil }
             return
         }
 
         let observations = results.compactMap { $0 as? VNRecognizedTextObservation }
 
-        // 候補抽出（極小・空文字は除外）
+        // 観測 → 候補化（極小・空文字を除外）
         struct Candidate { let obs: VNRecognizedTextObservation; let text: VNRecognizedText }
-        let minArea: CGFloat = 0.002
-        let candidates: [Candidate] = observations.compactMap { obs in
-            guard let top = obs.topCandidates(1).first else { return nil }
+        var candidates: [Candidate] = []
+        candidates.reserveCapacity(observations.count)
+
+        let minArea: CGFloat = 0.002 // 画面比での最小面積（ノイズ抑制）
+        for obs in observations {
+            guard let top = obs.topCandidates(1).first else { continue }
             let s = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
             let area = obs.boundingBox.width * obs.boundingBox.height
-            guard !s.isEmpty, area >= minArea else { return nil }
-            return Candidate(obs: obs, text: top)
+            guard !s.isEmpty, area >= minArea else { continue }
+            candidates.append(.init(obs: obs, text: top))
         }
 
         guard !candidates.isEmpty else {
-            DispatchQueue.main.async {
-                self.currentText = ""
-                self.currentBox = nil
-            }
+            DispatchQueue.main.async { self.currentText = ""; self.currentBox = nil }
             return
         }
 
-        // 画面中心に最も近い候補を選択
-        let center = CGPoint(x: 0.5, y: 0.5)
-        let best = candidates.min { a, b in
-            let ca = CGPoint(x: a.obs.boundingBox.midX, y: a.obs.boundingBox.midY)
-            let cb = CGPoint(x: b.obs.boundingBox.midX, y: b.obs.boundingBox.midY)
-            return squaredDistance(ca, center) < squaredDistance(cb, center)
-        }
+        // === 最上段 → その中で最左 ===
+        // 上にあるほど maxY が大きい（Vision正規化座標は左下原点）
+        let heights = candidates.map { $0.obs.boundingBox.height }.sorted()
+        let medianH = heights[heights.count/2]
+        let epsilon: CGFloat = max(0.015, min(0.06, medianH * 0.8)) // 行束ね幅の自動調整
+
+        let maxTopY = candidates.map { $0.obs.boundingBox.maxY }.max()!
+        let topRow = candidates.filter { (maxTopY - $0.obs.boundingBox.maxY) <= epsilon }
+        let best = topRow.min { $0.obs.boundingBox.minX < $1.obs.boundingBox.minX }
 
         DispatchQueue.main.async {
             self.currentText = best?.text.string ?? ""
-            self.currentBox = best?.obs.boundingBox
+            self.currentBox  = best?.obs.boundingBox
         }
     }
-}
-
-// MARK: - 小物ユーティリティ
-private func squaredDistance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
-    let dx = a.x - b.x
-    let dy = a.y - b.y
-    return dx*dx + dy*dy
 }

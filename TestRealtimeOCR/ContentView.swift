@@ -1,6 +1,5 @@
 import SwiftUI
 import AVFoundation
-import Vision
 
 struct ContentView: View {
     @StateObject private var ocr = OCRCameraModel()
@@ -8,12 +7,14 @@ struct ContentView: View {
     var body: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                // カメラプレビュー：左右の無駄な余白が出ない程度に大きめ
-                CameraPreview(session: ocr.session, box: ocr.currentBox)
+                // プレビューは大きめ（左右の無駄余白なし）
+                CameraPreview(session: ocr.session,
+                              box: ocr.currentBox,
+                              orientation: ocr.currentVideoOrientation)
                     .frame(width: geo.size.width, height: max(geo.size.height * 0.78, 300))
                     .clipped()
 
-                // 最低限のテキストエリア（3行まで）
+                // 最低限のテキストエリア（3行）
                 Text(ocr.currentText)
                     .font(.body)
                     .frame(maxWidth: .infinity, alignment: .leading)
